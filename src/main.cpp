@@ -4,7 +4,10 @@
 #include <nav_msgs/msg/path.hpp>
 
 #include <ar_interfaces/msg/vehicle_state.hpp>
+#include <ar_interfaces/msg/vehicle_interface.hpp>
 #include <ar_interfaces/msg/control.hpp>
+#include <ar_interfaces/msg/lateral_control_status.hpp>
+#include <ar_interfaces/msg/longitudinal_control_status.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -72,10 +75,16 @@ public:
 			"path_topic", "reference_path");
 		control_cmd_topic_ = declare_parameter<std::string>(
 			"control_cmd_topic", "/control");
+		vehicle_interface_topic_ = declare_parameter<std::string>(
+			"vehicle_interface_topic", "vehicle_interface");
+		lateral_status_topic_ = declare_parameter<std::string>(
+			"lateral_status_topic", "lateral_control_status");
+		longitudinal_status_topic_ = declare_parameter<std::string>(
+			"longitudinal_status_topic", "longitudinal_control_status");
 		max_steering_angle_rad_ = declare_parameter<double>(
 			"max_steering_angle_rad", 0.6);
 		steering_gain_ = declare_parameter<double>("steering_gain", 1.0);
-		crosstrack_gain_ = declare_parameter<double>("crosstrack_gain", 1.0);
+		crosstrack_gain_ = declare_parameter<double>("crosstrack_gain", 0.75);
 		target_speed_mps_ = declare_parameter<double>("target_speed_mps", 80.0);
 		speed_gain_ = declare_parameter<double>("speed_gain", 0.2);
 		throttle_command_ = declare_parameter<double>("throttle_command", 0.70);
@@ -96,9 +105,16 @@ public:
 		path_sub_ = create_subscription<nav_msgs::msg::Path>(
 			path_topic_, 10,
 			std::bind(&ControllerNode::on_path, this, std::placeholders::_1));
+		vehicle_interface_sub_ = create_subscription<ar_interfaces::msg::VehicleInterface>(
+			vehicle_interface_topic_, 10,
+			std::bind(&ControllerNode::on_vehicle_interface, this, std::placeholders::_1));
 
 		control_pub_ = create_publisher<ar_interfaces::msg::Control>(
 			control_cmd_topic_, 10);
+		lateral_status_pub_ = create_publisher<ar_interfaces::msg::LateralControlStatus>(
+			lateral_status_topic_, 10);
+		longitudinal_status_pub_ = create_publisher<ar_interfaces::msg::LongitudinalControlStatus>(
+			longitudinal_status_topic_, 10);
 
 		control_timer_ = create_wall_timer(timer_period,
 			std::bind(&ControllerNode::publish_control, this));
@@ -256,6 +272,10 @@ private:
 		latest_path_ = msg;
 	}
 
+	void on_vehicle_interface(const ar_interfaces::msg::VehicleInterface::SharedPtr msg) {
+		latest_vehicle_interface_ = msg;
+	}
+
 	void publish_control() {
 		if (!latest_state_ || !latest_path_) {
 			return;
@@ -338,6 +358,8 @@ private:
 
 		// longitudinal control error calculations
 		const double speed = std::hypot(latest_state_->vel.x, latest_state_->vel.y);
+		const double veh_acceleration = std::hypot(
+			latest_state_->linear_acc.x, latest_state_->linear_acc.y);
 
 		// lateral control computation
 		double steering = 0.0;
@@ -385,6 +407,71 @@ private:
 		control_msg.throttle_command = static_cast<float>(throttle);
 		control_msg.brake_command = static_cast<float>(brake);
 		control_pub_->publish(control_msg);
+
+		// compute trajectory curvature from path heading differences
+		double trajectory_curvature = 0.0;
+		{
+			const auto &poses = latest_path_->poses;
+			const size_t n = poses.size();
+			if (n >= 2) {
+				const size_t i0 = (best_index > 0) ? best_index - 1 : 0;
+				const size_t i1 = (best_index + 1 < n) ? best_index + 1 : n - 1;
+				if (i0 != i1) {
+					const auto &o0 = poses[i0].pose.orientation;
+					const auto &o1 = poses[i1].pose.orientation;
+					const double yaw0 = yaw_from_quaternion(o0.x, o0.y, o0.z, o0.w);
+					const double yaw1 = yaw_from_quaternion(o1.x, o1.y, o1.z, o1.w);
+					const double dx_p = poses[i1].pose.position.x - poses[i0].pose.position.x;
+					const double dy_p = poses[i1].pose.position.y - poses[i0].pose.position.y;
+					const double ds = std::hypot(dx_p, dy_p);
+					if (ds > 1e-6) {
+						trajectory_curvature = normalize_angle(yaw1 - yaw0) / ds;
+					}
+				}
+			}
+		}
+		const double trajectory_yaw_rate = speed * trajectory_curvature;
+
+		// publish lateral control status
+		ar_interfaces::msg::LateralControlStatus lat_status;
+		lat_status.ref_pos_x = target_pos.x;
+		lat_status.ref_pos_y = target_pos.y;
+		lat_status.ref_speed = effective_target_speed_mps_;
+		lat_status.trajectory_curvature = trajectory_curvature;
+		lat_status.trajectory_yaw_rate = trajectory_yaw_rate;
+		lat_status.position_index = static_cast<uint32_t>(best_index);
+		lat_status.veh_pos_x = x;
+		lat_status.veh_pos_y = y;
+		lat_status.veh_velocity = speed;
+		lat_status.veh_acceleration = veh_acceleration;
+		lat_status.veh_orientation = yaw;
+		lat_status.veh_yaw_rate = latest_state_->orient_vel.z;
+		lat_status.crosstrack_error = crosstrack_error;
+		lat_status.orientation_error = heading_error;
+		lat_status.steer_command = steering;
+		lat_status.steer_angle = latest_vehicle_interface_
+			? static_cast<double>(latest_vehicle_interface_->steering_angle_rad) : 0.0;
+		lateral_status_pub_->publish(lat_status);
+
+		// publish longitudinal control status
+		ar_interfaces::msg::LongitudinalControlStatus lon_status;
+		lon_status.ref_pos_x = target_pos.x;
+		lon_status.ref_pos_y = target_pos.y;
+		lon_status.ref_speed = effective_target_speed_mps_;
+		lon_status.trajectory_curvature = trajectory_curvature;
+		lon_status.trajectory_yaw_rate = trajectory_yaw_rate;
+		lon_status.position_index = static_cast<uint32_t>(best_index);
+		lon_status.veh_pos_x = x;
+		lon_status.veh_pos_y = y;
+		lon_status.veh_velocity = speed;
+		lon_status.veh_acceleration = veh_acceleration;
+		lon_status.veh_orientation = yaw;
+		lon_status.veh_yaw_rate = latest_state_->orient_vel.z;
+		lon_status.speed_error = speed_error;
+		lon_status.throttle_command = throttle;
+		lon_status.brake_command = brake;
+		longitudinal_status_pub_->publish(lon_status);
+
 		const auto steering_publish_time = std::chrono::steady_clock::now();
 		if (last_steering_publish_time_.time_since_epoch().count() != 0) {
 			const double publish_period_s =
@@ -601,12 +688,15 @@ private:
 	std::string vehicle_state_topic_;
 	std::string path_topic_;
 	std::string control_cmd_topic_;
+	std::string vehicle_interface_topic_;
+	std::string lateral_status_topic_;
+	std::string longitudinal_status_topic_;
 	std::string steering_controller_type_ = "stanley";
 	std::string config_file_path_;
 
 	double max_steering_angle_rad_ = 0.6;
 	double steering_gain_ = 1.0;
-	double crosstrack_gain_ = 0.5;
+	double crosstrack_gain_ = 0.75;
 	double target_speed_mps_ = 1.5;
 	double speed_gain_ = 0.2;
 	double throttle_command_ = 0.35;
@@ -622,10 +712,14 @@ private:
 
 	ar_interfaces::msg::VehicleState::SharedPtr latest_state_;
 	nav_msgs::msg::Path::SharedPtr latest_path_;
+	ar_interfaces::msg::VehicleInterface::SharedPtr latest_vehicle_interface_;
 
 	rclcpp::Subscription<ar_interfaces::msg::VehicleState>::SharedPtr vehicle_sub_;
 	rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
+	rclcpp::Subscription<ar_interfaces::msg::VehicleInterface>::SharedPtr vehicle_interface_sub_;
 	rclcpp::Publisher<ar_interfaces::msg::Control>::SharedPtr control_pub_;
+	rclcpp::Publisher<ar_interfaces::msg::LateralControlStatus>::SharedPtr lateral_status_pub_;
+	rclcpp::Publisher<ar_interfaces::msg::LongitudinalControlStatus>::SharedPtr longitudinal_status_pub_;
 	rclcpp::TimerBase::SharedPtr control_timer_;
 };
 
