@@ -9,6 +9,8 @@
 #include <ar_interfaces/msg/lateral_control_status.hpp>
 #include <ar_interfaces/msg/longitudinal_control_status.hpp>
 
+#include <Eigen/Dense>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -82,7 +84,7 @@ public:
 		longitudinal_status_topic_ = declare_parameter<std::string>(
 			"longitudinal_status_topic", "longitudinal_control_status");
 		max_steering_angle_rad_ = declare_parameter<double>(
-			"max_steering_angle_rad", 0.6);
+			"max_steering_angle_rad", 0.698131);
 		steering_gain_ = declare_parameter<double>("steering_gain", 1.0);
 		crosstrack_gain_ = declare_parameter<double>("crosstrack_gain", 0.75);
 		target_speed_mps_ = declare_parameter<double>("target_speed_mps", 80.0);
@@ -157,12 +159,12 @@ private:
 		}
 		if (section == "lateral_control" && key == "steering_controller") {
 			const std::string controller = to_lower_copy(trim_copy(raw_value));
-			if (controller == "stanley" || controller == "mpc" || controller == "anothermpc") {
+			if (controller == "stanley" || controller == "mpc" || controller == "anothermpc" || controller == "lqr") {
 				steering_controller_type_ = controller;
 				return;
 			}
 			RCLCPP_WARN(get_logger(),
-						"Invalid steering_controller '%s' at %s:%zu (expected 'stanley', 'mpc', or 'anothermpc')",
+						"Invalid steering_controller '%s' at %s:%zu (expected 'stanley', 'mpc', 'anothermpc', or 'lqr')",
 						raw_value.c_str(), path.c_str(), line_number);
 			return;
 		}
@@ -204,6 +206,21 @@ private:
 					brake_command_ = value;
 					return;
 				}
+			}
+			if (section == "vehicle_model") {
+				if (key == "mass") { veh_mass_ = value; return; }
+				if (key == "moment_of_inertia") { veh_iz_ = value; return; }
+				if (key == "lf") { veh_lf_ = value; return; }
+				if (key == "lr") { veh_lr_ = value; return; }
+				if (key == "cf") { veh_cf_ = value; return; }
+				if (key == "cr") { veh_cr_ = value; return; }
+			}
+			if (section == "lqr") {
+				if (key == "q_crosstrack_error") { lqr_q1_ = value; return; }
+				if (key == "q_crosstrack_error_rate") { lqr_q2_ = value; return; }
+				if (key == "q_heading_error") { lqr_q3_ = value; return; }
+				if (key == "q_heading_error_rate") { lqr_q4_ = value; return; }
+				if (key == "r_steering") { lqr_r_ = value; return; }
 			}
 			RCLCPP_WARN(get_logger(),
 						"Unknown config key '%s' in section [%s] at %s:%zu",
@@ -276,6 +293,87 @@ private:
 		latest_vehicle_interface_ = msg;
 	}
 
+	struct SegmentProjection {
+		double ref_x, ref_y;    // projected point on segment
+		double ref_yaw;         // interpolated heading at projection
+		double crosstrack;      // signed crosstrack error
+		double dist_sq;         // squared distance (for comparison)
+		bool valid;             // true if foot lies within segment (0 <= t <= 1)
+	};
+
+	SegmentProjection project_onto_segment(
+			double px, double py,
+			const geometry_msgs::msg::PoseStamped &ps_a,
+			const geometry_msgs::msg::PoseStamped &ps_b) const {
+		const double ax = ps_a.pose.position.x;
+		const double ay = ps_a.pose.position.y;
+		const double bx = ps_b.pose.position.x;
+		const double by = ps_b.pose.position.y;
+		const double abx = bx - ax;
+		const double aby = by - ay;
+		const double ab_sq = abx * abx + aby * aby;
+
+		SegmentProjection result{};
+		if (ab_sq < 1e-12) {
+			// degenerate segment
+			result.valid = false;
+			return result;
+		}
+
+		const double t = clamp(((px - ax) * abx + (py - ay) * aby) / ab_sq, 0.0, 1.0);
+		result.ref_x = ax + t * abx;
+		result.ref_y = ay + t * aby;
+
+		// interpolate heading
+		const auto &oa = ps_a.pose.orientation;
+		const auto &ob = ps_b.pose.orientation;
+		const double yaw_a = yaw_from_quaternion(oa.x, oa.y, oa.z, oa.w);
+		const double yaw_b = yaw_from_quaternion(ob.x, ob.y, ob.z, ob.w);
+		result.ref_yaw = yaw_a + t * normalize_angle(yaw_b - yaw_a);
+
+		// signed crosstrack error (positive = left of path)
+		const double dx = px - result.ref_x;
+		const double dy = py - result.ref_y;
+		const double sin_yaw = std::sin(result.ref_yaw);
+		const double cos_yaw = std::cos(result.ref_yaw);
+		result.crosstrack = -sin_yaw * dx + cos_yaw * dy;
+
+		result.dist_sq = dx * dx + dy * dy;
+		result.valid = true;
+		return result;
+	}
+
+	size_t find_closest_index_1(double x, double y) const {
+		size_t best_index = 0;
+		double best_dist_sq = std::numeric_limits<double>::max();
+		for (size_t i = 0; i < latest_path_->poses.size(); ++i) {
+			const auto &pose = latest_path_->poses[i].pose.position;
+			const double dx = pose.x - x;
+			const double dy = pose.y - y;
+			const double dist_sq = dx * dx + dy * dy;
+			if (dist_sq < best_dist_sq) {
+				best_dist_sq = dist_sq;
+				best_index = i;
+			}
+		}
+		return best_index;
+	}
+
+	size_t find_closest_index_2(double x, double y, double yaw) const {
+		const double cos_yaw = std::cos(yaw);
+		const double sin_yaw = std::sin(yaw);
+		for (size_t i = 0; i < latest_path_->poses.size(); ++i) {
+			const auto &pose = latest_path_->poses[i].pose.position;
+			const double dx = pose.x - x;
+			const double dy = pose.y - y;
+			const double x_vehicle = cos_yaw * dx + sin_yaw * dy;
+			if (x_vehicle > 0.0) {
+				return i;
+			}
+		}
+		return 0;
+	}
+
 	void publish_control() {
 		if (!latest_state_ || !latest_path_) {
 			return;
@@ -289,38 +387,81 @@ private:
 		const double x = latest_state_->pos.x;
 		const double y = latest_state_->pos.y;
 		const double yaw = latest_state_->orient.z;
+		const double pitch = latest_state_->orient.y;
+		const double roll = latest_state_->orient.x;
+		const double speed_x = latest_state_->vel.x;
+		double speed_y = latest_state_->vel.y;
 
-		size_t best_index = 0;
-		double best_dist_sq = std::numeric_limits<double>::max();
-		for (size_t i = 0; i < latest_path_->poses.size(); ++i) {
-			const auto &pose = latest_path_->poses[i].pose.position;
-			const double dx = pose.x - x;
-			const double dy = pose.y - y;
-			const double dist_sq = dx * dx + dy * dy;
-			if (dist_sq < best_dist_sq) {
-				best_dist_sq = dist_sq;
-				best_index = i;
+		const size_t best_index = find_closest_index_1(x, y);
+		//const size_t best_index = find_closest_index_2(x, y, yaw);
+
+		// --- Segment-projected crosstrack error ---
+		// Project vehicle position onto the path segments adjacent to the
+		// nearest discrete point.  This eliminates the ~30 cm CTE jumps that
+		// occur on curves when the discrete nearest-point switches between
+		// path indices.
+		const auto &poses = latest_path_->poses;
+		const size_t n_poses = poses.size();
+		double ref_x = poses[best_index].pose.position.x;
+		double ref_y = poses[best_index].pose.position.y;
+		double path_yaw = yaw_from_quaternion(
+			poses[best_index].pose.orientation.x,
+			poses[best_index].pose.orientation.y,
+			poses[best_index].pose.orientation.z,
+			poses[best_index].pose.orientation.w);
+		{
+			double best_proj_dist_sq = std::numeric_limits<double>::max();
+			// check segment before: (best_index-1, best_index)
+			if (best_index > 0) {
+				auto proj = project_onto_segment(x, y,
+					poses[best_index - 1], poses[best_index]);
+				if (proj.valid && proj.dist_sq < best_proj_dist_sq) {
+					best_proj_dist_sq = proj.dist_sq;
+					ref_x = proj.ref_x;
+					ref_y = proj.ref_y;
+					path_yaw = proj.ref_yaw;
+				}
+			}
+			// check segment after: (best_index, best_index+1)
+			if (best_index + 1 < n_poses) {
+				auto proj = project_onto_segment(x, y,
+					poses[best_index], poses[best_index + 1]);
+				if (proj.valid && proj.dist_sq < best_proj_dist_sq) {
+					best_proj_dist_sq = proj.dist_sq;
+					ref_x = proj.ref_x;
+					ref_y = proj.ref_y;
+					path_yaw = proj.ref_yaw;
+				}
 			}
 		}
-
-		const auto &target_pose = latest_path_->poses[best_index].pose;
-		const auto &target_pos = target_pose.position;
-		const auto &target_ori = target_pose.orientation;
-		double path_yaw = yaw_from_quaternion(
-			target_ori.x, target_ori.y, target_ori.z, target_ori.w);
-		//if (std::abs(normalize_angle(path_yaw - yaw)) > (kPi / 2.0)) {
-		//	path_yaw = normalize_angle(path_yaw);
-		//}
 
 		// lateral control error calculations
 		const double heading_error = -normalize_angle(path_yaw - yaw);
 		const double path_yaw_deg = path_yaw * kRadToDeg;
-		const double dx = x - target_pos.x;
-		const double dy = y - target_pos.y;
+		const double dx = x - ref_x;
+		const double dy = y - ref_y;
 		const double sin_yaw = std::sin(path_yaw);
 		const double cos_yaw = std::cos(path_yaw);
-		const double crosstrack_error = -sin_yaw * dx + cos_yaw * dy;
+		const double crosstrack_error_temp = -sin_yaw * dx + cos_yaw * dy;
 		const double heading_error_deg = heading_error * kRadToDeg;
+
+		// median filter (5 frame window) to crosstrack error to reduce noise from localization
+		crosstrack_error_buffer[0] = crosstrack_error_temp;
+		const double crosstrack_error_median = [&]() {
+			double sorted[5] = {	crosstrack_error_buffer[0],
+									crosstrack_error_buffer[1],
+									crosstrack_error_buffer[2],
+									crosstrack_error_buffer[3],
+									crosstrack_error_buffer[4]};
+			std::sort(sorted, sorted + 5);
+			return sorted[2];
+		}();
+		crosstrack_error_buffer[4] = crosstrack_error_buffer[3];
+		crosstrack_error_buffer[3] = crosstrack_error_buffer[2];
+		crosstrack_error_buffer[2] = crosstrack_error_buffer[1];
+		crosstrack_error_buffer[1] = crosstrack_error_buffer[0];
+
+		const double crosstrack_error = crosstrack_error_median;
 
 		// adaptive target speed: reduce when heading error is large
 		constexpr double kSlowdownHeadingThreshDeg = 5.0;
@@ -357,56 +498,9 @@ private:
 		}
 
 		// longitudinal control error calculations
-		const double speed = std::hypot(latest_state_->vel.x, latest_state_->vel.y);
+		const double speed = std::hypot(speed_x, speed_y);
 		const double veh_acceleration = std::hypot(
 			latest_state_->linear_acc.x, latest_state_->linear_acc.y);
-
-		// lateral control computation
-		double steering = 0.0;
-		{
-			const auto t0 = std::chrono::steady_clock::now();
-			if (steering_controller_type_ == "mpc") {
-				steering = MPCController(heading_error, crosstrack_error, speed);
-			} else if (steering_controller_type_ == "anothermpc") {
-				steering = AnotherMPC(heading_error, crosstrack_error, speed);
-			} else {
-				steering = StanleyController(heading_error, crosstrack_error, speed);
-			}
-			const auto t1 = std::chrono::steady_clock::now();
-			const double steering_compute_us =
-				std::chrono::duration<double, std::micro>(t1 - t0).count();
-			RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 500,
-				"[%s] steering computation: %.2f us",
-				steering_controller_type_.c_str(), steering_compute_us);
-		}
-		const double speed_error = effective_target_speed_mps_ - speed;
-		
-		// longitudinal control computation with mutually exclusive throttle/brake outputs
-		double throttle = 0.0;
-		double brake = 0.0;
-		if (speed_error >= 0.0) {
-			throttle = clamp(throttle_command_ + speed_gain_ * speed_error, 0.0, 1.0);
-		} else {
-			brake = clamp(brake_command_ + brake_gain_ * (-speed_error), 0.0, 1.0);
-		}
-
-		// log control info at a throttled rate
-		RCLCPP_INFO_THROTTLE(
-			get_logger(), *get_clock(), 500,
-			"crosstrack=%.3f m heading_err=%.2f deg steer=%.3f throttle=%.3f brake=%.3f target_v=%.1f/%.1f",
-			crosstrack_error, heading_error_deg, steering, throttle, brake,
-			effective_target_speed_mps_, target_speed_mps_);
-		RCLCPP_INFO_THROTTLE(
-			get_logger(), *get_clock(), 500,
-			"ref_pos=(%.3f, %.3f) ref_yaw=%.2f deg",
-			target_pos.x, target_pos.y, path_yaw_deg);
-
-		// publish control command
-		ar_interfaces::msg::Control control_msg;
-		control_msg.steering_command = static_cast<float>(steering);
-		control_msg.throttle_command = static_cast<float>(throttle);
-		control_msg.brake_command = static_cast<float>(brake);
-		control_pub_->publish(control_msg);
 
 		// compute trajectory curvature from path heading differences
 		double trajectory_curvature = 0.0;
@@ -432,11 +526,99 @@ private:
 		}
 		const double trajectory_yaw_rate = speed * trajectory_curvature;
 
+		// lateral control computation
+		double steering = 0.0;
+		{
+			const auto t0 = std::chrono::steady_clock::now();
+			if (steering_controller_type_ == "mpc") {
+				steering = MPCController(heading_error, crosstrack_error, speed);
+			} else if (steering_controller_type_ == "anothermpc") {
+				steering = AnotherMPC(heading_error, crosstrack_error, speed);
+			} else if (steering_controller_type_ == "lqr") {
+				const double crosstrack_error_rate =
+					(crosstrack_error - prev_crosstrack_error_) / control_dt_;
+				const double heading_error_rate =
+					latest_state_->orient_vel.z - speed * trajectory_curvature;
+				const double roll_angle = latest_state_->orient.x;
+				steering = LQRController(crosstrack_error, crosstrack_error_rate,
+										heading_error, heading_error_rate,
+										speed, roll_angle);
+
+				// rate limiter to prevent excessive steering commands from LQR during aggressive maneuvers
+				const double max_steering_rate_rad_per_sec = 0.5;  // example value
+				const double max_steering_change = max_steering_rate_rad_per_sec * control_dt_;
+				const double steering_change = steering - previous_steering_cmd_rad_;
+				if (steering_change > max_steering_change) {
+					steering = previous_steering_cmd_rad_ + max_steering_change;
+				} else if (steering_change < -max_steering_change) {
+					steering = previous_steering_cmd_rad_ - max_steering_change;
+				}
+				steering = clamp(steering, -max_steering_angle_rad_, max_steering_angle_rad_);
+				previous_steering_cmd_rad_ = steering;
+
+			} else {
+				steering = StanleyController(heading_error, crosstrack_error, speed);
+				//steering = 0.5;
+				// Assuming steer_cmd is between -1.0 and 1.0
+				const double MAX_CHANGE_PERCENT = 0.025; // 2.5%
+				const double MAX_CHANGE = MAX_CHANGE_PERCENT * max_steering_angle_rad_;
+				const double steering_change = steering - previous_steering_cmd_rad_;
+				if (steering_change > MAX_CHANGE) {
+					steering = previous_steering_cmd_rad_ + MAX_CHANGE;
+				} else if (steering_change < -MAX_CHANGE) {
+					steering = previous_steering_cmd_rad_ - MAX_CHANGE;
+				}
+				steering = clamp(steering, -max_steering_angle_rad_, max_steering_angle_rad_);
+				previous_steering_cmd_rad_ = steering;
+			}
+			const auto t1 = std::chrono::steady_clock::now();
+			const double steering_compute_us =
+				std::chrono::duration<double, std::micro>(t1 - t0).count();
+			RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 500,
+				"[%s] steering computation: %.2f us",
+				steering_controller_type_.c_str(), steering_compute_us);
+		}
+
+		// update previous crosstrack error for finite difference
+		prev_crosstrack_error_ = crosstrack_error;
+		const double speed_error = effective_target_speed_mps_ - speed;
+		
+		// longitudinal control computation with mutually exclusive throttle/brake outputs
+		double throttle = 0.0;
+		double brake = 0.0;
+		if (speed_error >= 0.0) {
+			throttle = clamp(throttle_command_ + speed_gain_ * speed_error, 0.0, 1.0);
+		} else {
+			brake = clamp(brake_command_ + brake_gain_ * (-speed_error), 0.0, 1.0);
+		}
+
+		// log control info at a throttled rate
+		RCLCPP_INFO_THROTTLE(
+			get_logger(), *get_clock(), 500,
+			"crosstrack=%.3f m heading_err=%.2f deg steer=%.3f throttle=%.3f brake=%.3f target_v=%.1f/%.1f",
+			crosstrack_error, heading_error_deg, steering, throttle, brake,
+			effective_target_speed_mps_, target_speed_mps_);
+		RCLCPP_INFO_THROTTLE(
+			get_logger(), *get_clock(), 500,
+			"ref_pos=(%.3f, %.3f) ref_yaw=%.2f deg",
+			ref_x, ref_y, path_yaw_deg);
+
+		// publish control command
+		ar_interfaces::msg::Control control_msg;
+		//control_msg.steering_command = static_cast<float>(steering);		
+		control_msg.steering_command = static_cast<float>(steering*0.47232);
+		control_msg.throttle_command = static_cast<float>(throttle);
+		//control_msg.throttle_command = static_cast<float>(0.8);
+
+		control_msg.brake_command = static_cast<float>(brake);
+		control_pub_->publish(control_msg);
+
 		// publish lateral control status
 		ar_interfaces::msg::LateralControlStatus lat_status;
-		lat_status.ref_pos_x = target_pos.x;
-		lat_status.ref_pos_y = target_pos.y;
+		lat_status.ref_pos_x = ref_x;
+		lat_status.ref_pos_y = ref_y;
 		lat_status.ref_speed = effective_target_speed_mps_;
+		lat_status.ref_orientation = path_yaw;
 		lat_status.trajectory_curvature = trajectory_curvature;
 		lat_status.trajectory_yaw_rate = trajectory_yaw_rate;
 		lat_status.position_index = static_cast<uint32_t>(best_index);
@@ -444,6 +626,8 @@ private:
 		lat_status.veh_pos_y = y;
 		lat_status.veh_velocity = speed;
 		lat_status.veh_acceleration = veh_acceleration;
+		lat_status.veh_roll = roll;
+		lat_status.veh_pitch = pitch;
 		lat_status.veh_orientation = yaw;
 		lat_status.veh_yaw_rate = latest_state_->orient_vel.z;
 		lat_status.crosstrack_error = crosstrack_error;
@@ -455,8 +639,9 @@ private:
 
 		// publish longitudinal control status
 		ar_interfaces::msg::LongitudinalControlStatus lon_status;
-		lon_status.ref_pos_x = target_pos.x;
-		lon_status.ref_pos_y = target_pos.y;
+		lon_status.ref_pos_x = ref_x;
+		lon_status.ref_pos_y = ref_y;
+		lon_status.ref_orientation = path_yaw;
 		lon_status.ref_speed = effective_target_speed_mps_;
 		lon_status.trajectory_curvature = trajectory_curvature;
 		lon_status.trajectory_yaw_rate = trajectory_yaw_rate;
@@ -490,7 +675,9 @@ private:
 		const double speed_denom = std::max(speed, 0.1);
 		const double crosstrack_term = std::atan2(crosstrack_gain_ * crosstrack_error, speed_denom);
 		const double raw_steering = steering_gain_ * heading_error + crosstrack_term;
-		return clamp(raw_steering, -0.8*max_steering_angle_rad_, 0.8*max_steering_angle_rad_);
+		//return clamp(raw_steering, -1.0*max_steering_angle_rad_, 1.0*max_steering_angle_rad_);
+		return clamp(raw_steering, -1.0, 1.0);
+
 	}
 
 	// MPC on a kinematic bicycle model tuned with Toyota AE86-like geometry.
@@ -685,6 +872,116 @@ private:
 		return U[0];
 	}
 
+	// Linear Quadratic Regulator on the dynamic bicycle model.
+	// State vector: x = [e_y, ė_y, e_ψ, ė_ψ]^T
+	// Input: u = δ (front steering angle)
+	// Road banking (roll angle) compensated via feedforward.
+	// Gain K is cached and recomputed only when speed changes significantly.
+	double LQRController(double crosstrack_error, double crosstrack_error_rate,
+						 double heading_error, double heading_error_rate,
+						 double speed, double roll_angle) {
+		constexpr double kMinSpeed = 0.5;
+		constexpr double kGravity = 9.81;
+		constexpr double kSpeedTolerance = 0.5;
+		constexpr int kDareIterations = 200;
+
+		const double vx = std::max(speed, kMinSpeed);
+		const double max_delta = 1.0 * max_steering_angle_rad_;
+
+		// Recompute LQR gain K when speed changes beyond tolerance
+		if (!lqr_gain_valid_ || std::abs(vx - lqr_prev_speed_) > kSpeedTolerance) {
+			const double m  = veh_mass_;
+			const double Iz = veh_iz_;
+			const double lf = veh_lf_;
+			const double lr = veh_lr_;
+			const double Cf = veh_cf_;
+			const double Cr = veh_cr_;
+
+			const double a = Cf + Cr;
+			const double b = lr * Cr - lf * Cf;
+			const double c = lf * lf * Cf + lr * lr * Cr;
+			const double d = m * vx;
+			const double e = Iz * vx;
+
+			// Continuous-time dynamic bicycle model in error coordinates
+			//   ė_y   = ė_y
+			//   ë_y   = -(Cf+Cr)/(m*vx) * ė_y + (Cf+Cr)/m * e_ψ + (lr*Cr-lf*Cf)/(m*vx) * ė_ψ + Cf/m * δ
+			//   ė_ψ   = ė_ψ
+			//   ë_ψ   = (lr*Cr-lf*Cf)/(Iz*vx) * ė_y - (lr*Cr-lf*Cf)/Iz * e_ψ - (lf²*Cf+lr²*Cr)/(Iz*vx) * ė_ψ + lf*Cf/Iz * δ
+			Eigen::Matrix4d Ac = Eigen::Matrix4d::Zero();
+			Ac(0, 1) = 1.0;
+			Ac(1, 1) = -a / d;
+			Ac(1, 2) = a / m;
+			Ac(1, 3) = b / d;
+			Ac(2, 3) = 1.0;
+			Ac(3, 1) = b / e;
+			Ac(3, 2) = -b / Iz;
+			Ac(3, 3) = -c / e;
+
+			Eigen::Vector4d Bc;
+			Bc << 0.0, Cf / m, 0.0, lf * Cf / Iz;
+
+			// Bilinear (Tustin) discretization — unconditionally A-stable.
+			const double dt = control_dt_;
+			const Eigen::Matrix4d I4 = Eigen::Matrix4d::Identity();
+			const Eigen::Matrix4d half_Ac_dt = Ac * (dt * 0.5);
+			const Eigen::Matrix4d ImH_inv = (I4 - half_Ac_dt).inverse();
+			const Eigen::Matrix4d Ad = ImH_inv * (I4 + half_Ac_dt);
+			const Eigen::Vector4d Bd = ImH_inv * (Bc * dt);
+
+			// Q and R from config
+			Eigen::Matrix4d Q = Eigen::Matrix4d::Zero();
+			Q(0, 0) = lqr_q1_;
+			Q(1, 1) = lqr_q2_;
+			Q(2, 2) = lqr_q3_;
+			Q(3, 3) = lqr_q4_;
+			const double R = lqr_r_;
+
+			// Solve DARE iteratively:
+			//   P = Q + Ad^T P Ad - (Ad^T P Bd)(R + Bd^T P Bd)^{-1}(Bd^T P Ad)
+			// Since input is scalar, S = R + Bd^T P Bd is scalar — no matrix inverse needed.
+			Eigen::Matrix4d P = Q;
+			for (int iter = 0; iter < kDareIterations; ++iter) {
+				const Eigen::Vector4d PBd = P * Bd;
+				const double S = R + Bd.dot(PBd);
+				const Eigen::Matrix4d AtPA = Ad.transpose() * P * Ad;
+				const Eigen::Vector4d AtPBd = Ad.transpose() * PBd;
+				P = Q + AtPA - (AtPBd * AtPBd.transpose()) / S;
+			}
+
+			// Compute optimal gain: K = (R + Bd^T P Bd)^{-1} * Bd^T P Ad
+			const double S = R + Bd.dot(P * Bd);
+			lqr_K_ = (Bd.transpose() * P * Ad) / S;
+
+			lqr_prev_speed_ = vx;
+			lqr_gain_valid_ = true;
+
+			RCLCPP_INFO(get_logger(),
+						"LQR gain recomputed at v=%.1f m/s: K=[%.4f, %.4f, %.4f, %.4f]",
+						vx, lqr_K_(0), lqr_K_(1), lqr_K_(2), lqr_K_(3));
+
+			if (!lqr_K_.allFinite()) {
+				RCLCPP_WARN(get_logger(), "LQR gain contains NaN/Inf at v=%.1f m/s, invalidating", vx);
+				lqr_K_.setZero();
+				lqr_gain_valid_ = false;
+			}
+		}
+
+		// State feedback: u = K * x  (sign flipped because the bicycle model's B
+		// uses the standard "positive δ = left turn" convention, but this game
+		// uses "positive δ = right turn", matching the MPC controllers' B = -v*dt/L)
+		Eigen::Vector4d state;
+		state << crosstrack_error, crosstrack_error_rate, heading_error, heading_error_rate;
+		const double u_fb = lqr_K_.dot(state);
+
+		// Road banking feedforward: compensate lateral gravity component through front tires
+		const double u_bank = -veh_mass_ * kGravity * std::sin(roll_angle) / veh_cf_;
+
+		const double delta = clamp(u_fb + u_bank, -max_delta, max_delta);
+		previous_steering_cmd_rad_ = delta;
+		return delta;
+	}
+
 	std::string vehicle_state_topic_;
 	std::string path_topic_;
 	std::string control_cmd_topic_;
@@ -694,7 +991,7 @@ private:
 	std::string steering_controller_type_ = "stanley";
 	std::string config_file_path_;
 
-	double max_steering_angle_rad_ = 0.6;
+	double max_steering_angle_rad_ = 0.698131;
 	double steering_gain_ = 1.0;
 	double crosstrack_gain_ = 0.75;
 	double target_speed_mps_ = 1.5;
@@ -709,6 +1006,35 @@ private:
 	double control_rate_hz_ = 30.0;
 	double control_dt_ = 1.0 / 30.0;
 	std::chrono::steady_clock::time_point last_steering_publish_time_{};
+
+	// state for localization jump detection and mitigation
+	double prev_x_ = 0.0;
+	double prev_y_ = 0.0;
+	double prev_yaw_ = 0.0;
+	double prev_speed = 0.0;
+	double crosstrack_error_buffer[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+
+
+	// vehicle model parameters (dynamic bicycle model)
+	double veh_mass_ = 1085.0;
+	double veh_iz_ = 1752.0;
+	double veh_lf_ = 1.2;
+	double veh_lr_ = 1.2;
+	double veh_cf_ = 80000.0;
+	double veh_cr_ = 80000.0;
+
+	// LQR tuning parameters
+	double lqr_q1_ = 1.0;   // crosstrack error
+	double lqr_q2_ = 0.0;   // crosstrack error rate
+	double lqr_q3_ = 1.0;   // heading error
+	double lqr_q4_ = 0.0;   // heading error rate
+	double lqr_r_ = 1.0;    // steering input
+
+	// LQR cached gain and state
+	Eigen::RowVector4d lqr_K_ = Eigen::RowVector4d::Zero();
+	double lqr_prev_speed_ = -1.0;
+	bool lqr_gain_valid_ = false;
+	double prev_crosstrack_error_ = 100.0;
 
 	ar_interfaces::msg::VehicleState::SharedPtr latest_state_;
 	nav_msgs::msg::Path::SharedPtr latest_path_;
